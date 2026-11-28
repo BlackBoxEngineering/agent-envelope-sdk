@@ -337,6 +337,27 @@ test('v1 remote mint delegation vector matches exported SDK behavior', () => {
     assert.equal(recoverActionAddress(mint.remotePayload, mint.remoteSignature), mint.remoteRecoveredAddress);
 });
 
+test('a mint request must respect the delegate expiry, including an open-ended grant', () => {
+    const mint = vector.mintDelegation;
+    const end = FIXED_NOW + 60_000;
+    for (const [delegateEnd, requestEnd, valid] of [
+        [end, null, false], [end, undefined, false], [end, '', false],
+        [end, end - 1, true], [end, end, true], [end, end + 1, false],
+        [null, null, true], [null, end, true],
+    ]) {
+        const delegate = buildMintDelegate(deriveDomainSeed(), {
+            ...mint.delegate, timeWindow: { notBefore: FIXED_NOW, notAfter: delegateEnd },
+        });
+        const timeWindow = { notBefore: FIXED_NOW };
+        if (requestEnd !== undefined) timeWindow.notAfter = requestEnd;
+        const request = buildMintRequest(hexToBytes(vector.seeds.botSeedHex), delegate, {
+            ...mint.request, timeWindow,
+        });
+        const result = withFixedNow(() => verifyMintRequest(request, delegate));
+        assert.equal(result.valid, valid, `delegate end ${delegateEnd}, request end ${requestEnd}`);
+    }
+});
+
 test('remote mint path fails closed on delegate, request, and remote signature mutation', () => {
     const mint = vector.mintDelegation;
 

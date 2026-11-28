@@ -449,7 +449,8 @@ export function verifyMintRequest(request, delegate) {
         const { notBefore: dNB, notAfter: dNA } = delegate.timeWindow;
         const { notBefore: rNB, notAfter: rNA } = request.timeWindow;
         if (dNB !== null && rNB !== null && rNB < dNB) return { valid: false, reason: 'request timeWindow starts before delegate' };
-        if (dNA !== null && rNA !== null && rNA > dNA) return { valid: false, reason: 'request timeWindow ends after delegate' };
+        if (dNA !== null && !Number.isSafeInteger(rNA)) return { valid: false, reason: 'delegate expiry requires a request notAfter timestamp' };
+        if (dNA !== null && rNA > dNA) return { valid: false, reason: 'request timeWindow ends after delegate' };
         if (dNA !== null && rNB !== null && rNB > dNA) return { valid: false, reason: 'request timeWindow outside delegate' };
         return { valid: true };
     } catch (err) {
