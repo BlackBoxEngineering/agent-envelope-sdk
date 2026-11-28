@@ -24,7 +24,7 @@ hosted product.
 |----------------|----------------|
 | Issuing delegates | The vault owner, via the browser console |
 | Choosing bot policy | The delegate issuer (`any-signed-bot` vs `address-set`) |
-| Enforcing `maxUses` | The verifier (caller in sovereign mode, hosted API in governed mode) |
+| Enforcing `maxUses` | The executor reserves a use in a persistent ledger before performing the action, in both sovereign and hosted modes |
 | Enforcing `maxMints` | The hosted API |
 | Nonce replay prevention | The hosted API |
 | Revoking capabilities | The governance layer (time windows, API key rotation, record status) |
@@ -41,14 +41,11 @@ When a delegate issuer chooses `any-signed-bot`, they are explicitly allowing op
 
 ### `maxUses` enforcement requires state
 
-The SDK is stateless. It cannot track how many times a capability has been used because that requires persistent storage. Usage enforcement is the responsibility of the verifier:
+The action envelope carries the signed use limit. A one-use command can pass verification several times before it runs once.
 
-- In **sovereign mode**, the caller is their own verifier and must track usage themselves.
-- In **portal-governed mode**, the hosted API enforces `maxUses`, `maxMints`, and nonce replay.
+In **sovereign mode**, the executor can enforce the limit entirely offline. Before acting, it atomically checks the remaining allowance and reserves one use for that capability in persistent storage. Executors that accept the same capability must share that accounting so concurrent requests and retries respect the same limit.
 
-Using the SDK offline without a verifier will always permit unrestricted signing. This is the documented behaviour of sovereign mode — you are your own authority, and you are responsible for enforcement.
-
-If you want turnkey enforcement, use the hosted governance layer. If you want full control, build your own verifier. The SDK supports both paths.
+With **hosted governance**, mint admission checks the requested allowance against the delegate’s `maxUsesPerAction`, enforces `maxMints`, and reserves the mint nonce. The hosted action-verification route records a verification event. The executor still reserves the action use when it admits execution.
 
 ### The SDK honours the issuer's policy
 
@@ -59,7 +56,7 @@ The SDK does not second-guess the delegate issuer. If the issuer granted a capab
 | Threat | Mitigation |
 |--------|------------|
 | Rogue bot mints without authorisation | Impossible without a vault-signed delegate |
-| Attacker exhausts `maxUses` | Verifier enforcement (hosted API or caller) |
+| Repeated execution beyond `maxUses` | The executor denies admission once the capability’s allowance is exhausted |
 | Attacker replays a nonce | Hosted API nonce tracking |
 | Stolen capability used after expiry | Time window decay checked at verification |
 | Compromised bot key | `address-set` policy limits blast radius; revoke delegate or rotate API key |

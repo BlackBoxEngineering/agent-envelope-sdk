@@ -63,22 +63,38 @@ function _seedAddr(seed) {
 }
 
 // valid(e) = shape(e) ∧ policy(e.decayPolicy, e.timeWindow, e.limits)
-function _validateActionEnvelope(envelope) {
+function _validateActionEnvelope(envelope, recordAgentId) {
+    if (envelope.type !== 'agentenvelope.actionEnvelope') return { valid: false, reason: 'action envelope type is invalid' };
+    if (envelope.version !== 1) return { valid: false, reason: 'action envelope version is invalid' };
+    if (typeof envelope.agentId !== 'string' || !envelope.agentId.trim()) return { valid: false, reason: 'action envelope agent id is invalid' };
+    if (envelope.agentId !== recordAgentId) return { valid: false, reason: 'agent id mismatch' };
     if (!Number.isInteger(envelope.actionIndex) || envelope.actionIndex < 0) return { valid: false, reason: 'actionIndex is invalid' };
-    if (typeof envelope.operation !== 'string' || envelope.operation.length === 0) return { valid: false, reason: 'operation is invalid' };
+    if (typeof envelope.operation !== 'string' || envelope.operation.trim().length === 0) return { valid: false, reason: 'operation is invalid' };
     if (!Array.isArray(envelope.resources) || envelope.resources.length === 0) return { valid: false, reason: 'resources are invalid' };
-    const { notBefore, notAfter } = envelope.timeWindow ?? {};
-    const hasNotBefore = notBefore !== null && notBefore !== undefined;
-    const hasNotAfter = notAfter !== null && notAfter !== undefined;
+    for (const resource of envelope.resources) {
+        if (typeof resource !== 'string' || resource.trim().length === 0) return { valid: false, reason: 'resources are invalid' };
+    }
+    const timeWindow = envelope.timeWindow;
+    if (!timeWindow || typeof timeWindow !== 'object' || Array.isArray(timeWindow) ||
+        !Object.hasOwn(timeWindow, 'notBefore') || !Object.hasOwn(timeWindow, 'notAfter')) {
+        return { valid: false, reason: 'timeWindow must include notBefore and notAfter' };
+    }
+    const { notBefore, notAfter } = timeWindow;
+    const hasNotBefore = notBefore !== null;
+    const hasNotAfter = notAfter !== null;
     if (hasNotBefore && !Number.isSafeInteger(notBefore)) return { valid: false, reason: 'timeWindow notBefore is invalid' };
     if (hasNotAfter && !Number.isSafeInteger(notAfter)) return { valid: false, reason: 'timeWindow notAfter is invalid' };
     if (hasNotBefore && hasNotAfter && notAfter <= notBefore) return { valid: false, reason: 'timeWindow is invalid' };
     const mode = envelope.decayPolicy?.mode;
     if (!Object.values(DECAY_MODES).includes(mode)) return { valid: false, reason: 'decayPolicy mode is invalid' };
     if ((mode === DECAY_MODES.TIME || mode === DECAY_MODES.BOTH) && !hasNotBefore && !hasNotAfter) return { valid: false, reason: 'timeWindow is required' };
-    const maxUses = envelope.limits?.maxUses;
-    if ((mode === DECAY_MODES.ACTION || mode === DECAY_MODES.BOTH) && (!Number.isSafeInteger(maxUses) || maxUses < 1)) return { valid: false, reason: 'maxUses is invalid' };
-    if ((mode === DECAY_MODES.NONE || mode === DECAY_MODES.TIME) && maxUses !== null && maxUses !== undefined && (!Number.isSafeInteger(maxUses) || maxUses < 1)) return { valid: false, reason: 'maxUses is invalid' };
+    if (!envelope.limits || typeof envelope.limits !== 'object' || Array.isArray(envelope.limits) || !Object.hasOwn(envelope.limits, 'maxUses')) return { valid: false, reason: 'maxUses is required' };
+    const maxUses = envelope.limits.maxUses;
+    if (maxUses === null) {
+        if (mode === DECAY_MODES.ACTION || mode === DECAY_MODES.BOTH) return { valid: false, reason: 'maxUses is invalid' };
+    } else if (!Number.isSafeInteger(maxUses) || maxUses < 1) {
+        return { valid: false, reason: 'maxUses is invalid' };
+    }
     if (envelope.limits?.enforcement !== 'external') return { valid: false, reason: 'limits enforcement is invalid' };
     return { valid: true };
 }
@@ -221,7 +237,12 @@ export function isAuthorityLegitimate(state) {
     if (state.type !== 'agentenvelope.legitimacyState') return { valid: false, reason: 'legitimacy state type is invalid' };
     if (state.version !== 1) return { valid: false, reason: 'legitimacy state version is invalid' };
     if (state.status !== 'legitimate') return { valid: false, reason: `authority legitimacy is ${state.status}` };
-    if (state.expiresAt && Date.parse(state.expiresAt) <= Date.now()) return { valid: false, reason: 'legitimacy policy expired' };
+    const { expiresAt } = state;
+    if (expiresAt !== undefined && expiresAt !== null) {
+        const expiryTime = typeof expiresAt === 'string' ? Date.parse(expiresAt) : NaN;
+        if (!Number.isFinite(expiryTime)) return { valid: false, reason: 'legitimacy expiry is invalid' };
+        if (expiryTime <= Date.now()) return { valid: false, reason: 'legitimacy policy expired' };
+    }
     return { valid: true };
 }
 
@@ -278,6 +299,30 @@ export function verifyReceipt(receipt, expectedAttesterAddress) {
     }
 }
 
+function mintDelegateId(issuerAddress, domainHash, nonce) {
+    return `ae-delegate-${contentHash({ issuerAddress, domainHash, nonce }).slice(2, 18)}`;
+}
+
+function mintRequestId(botAddress, delegateId, nonce) {
+    return `ae-request-${contentHash({ botAddress, delegateId, nonce }).slice(2, 18)}`;
+}
+
+function isHexAddress(value) {
+    return typeof value === 'string' && /^0x[a-fA-F0-9]{40}$/.test(value);
+}
+
+function isNonblankString(value) {
+    return typeof value === 'string' && value.trim().length > 0;
+}
+
+function isScopeList(value) {
+    if (!Array.isArray(value) || value.length === 0) return false;
+    for (const entry of value) {
+        if (!isNonblankString(entry)) return false;
+    }
+    return true;
+}
+
 /**
  * Build a signed mint delegate from domain authority material.
  * The delegate says which bots may request capabilities, for which operations,
@@ -290,18 +335,18 @@ export function verifyReceipt(receipt, expectedAttesterAddress) {
  */
 export function buildMintDelegate(domainSeed, input) {
     if (!(domainSeed instanceof Uint8Array) || domainSeed.length !== 32) throw new Error('domainSeed must be a 32-byte Uint8Array');
-    const issuerAddress = _seedAddr(domainSeed);
-    const { avatarAddress, domainHash, legitimacyRef, allowedOperations, allowedResources, botPolicy, allowedBotAddresses, actionIndexPolicy, maxMints, maxUsesPerAction, timeWindow, nonce, issuedAt } = input;
-    if (avatarAddress !== undefined && !/^0x[a-fA-F0-9]{40}$/.test(avatarAddress)) throw new Error('avatarAddress must be a 0x-prefixed 20-byte hex address');
-    if (botPolicy === 'address-set') {
-        if (!Array.isArray(allowedBotAddresses) || allowedBotAddresses.length === 0) throw new Error('address-set policy requires at least one allowedBotAddresses entry');
-        for (const addr of allowedBotAddresses) {
-            if (!/^0x[a-fA-F0-9]{40}$/.test(addr)) throw new Error(`allowedBotAddresses entry is not a valid address: ${addr}`);
-        }
-    }
-    const delegateId = `ae-delegate-${contentHash({ issuerAddress, domainHash, nonce }).slice(2, 18)}`;
-    const delegateBody = { type: 'agentenvelope.mintDelegate', version: 1, delegateId, ...(legitimacyRef ? { legitimacyRef } : {}), issuerAddress, ...(avatarAddress !== undefined ? { avatarAddress } : {}), domainHash, allowedOperations, allowedResources, botPolicy, ...(botPolicy === 'address-set' ? { allowedBotAddresses } : {}), actionIndexPolicy, maxMints, maxUsesPerAction, timeWindow, nonce, issuedAt };
     try {
+        const issuerAddress = _seedAddr(domainSeed);
+        const { avatarAddress, domainHash, legitimacyRef, allowedOperations, allowedResources, botPolicy, allowedBotAddresses, actionIndexPolicy, maxMints, maxUsesPerAction, timeWindow, nonce, issuedAt } = input;
+        if (avatarAddress !== undefined && !/^0x[a-fA-F0-9]{40}$/.test(avatarAddress)) throw new Error('avatarAddress must be a 0x-prefixed 20-byte hex address');
+        if (botPolicy === 'address-set') {
+            if (!Array.isArray(allowedBotAddresses) || allowedBotAddresses.length === 0) throw new Error('address-set policy requires at least one allowedBotAddresses entry');
+            for (const addr of allowedBotAddresses) {
+                if (!/^0x[a-fA-F0-9]{40}$/.test(addr)) throw new Error(`allowedBotAddresses entry is not a valid address: ${addr}`);
+            }
+        }
+        const delegateId = mintDelegateId(issuerAddress, domainHash, nonce);
+        const delegateBody = { type: 'agentenvelope.mintDelegate', version: 1, delegateId, ...(legitimacyRef ? { legitimacyRef } : {}), issuerAddress, ...(avatarAddress !== undefined ? { avatarAddress } : {}), domainHash, allowedOperations, allowedResources, botPolicy, ...(botPolicy === 'address-set' ? { allowedBotAddresses } : {}), actionIndexPolicy, maxMints, maxUsesPerAction, timeWindow, nonce, issuedAt };
         const hash = keccak_256(_prefix(_b, encoder.encode(canonicalJSON(delegateBody))));
         const sig = secp256k1.sign(hash, _seedToKey(domainSeed));
         const issuerSignature = `0x${sig.r.toString(16).padStart(64, '0')}${sig.s.toString(16).padStart(64, '0')}${(sig.recovery + 27).toString(16).padStart(2, '0')}`;
@@ -323,26 +368,47 @@ export function buildMintDelegate(domainSeed, input) {
  */
 export function verifyMintDelegate(delegate, expectedIssuerAddress) {
     try {
+        if (!delegate || typeof delegate !== 'object' || Array.isArray(delegate)) return { valid: false, reason: 'delegate must be an object' };
         const { issuerSignature, ...delegateBody } = delegate;
+        const { issuerAddress, domainHash, nonce, allowedBotAddresses, actionIndexPolicy, timeWindow, legitimacyRef } = delegateBody;
         if (delegateBody.type !== 'agentenvelope.mintDelegate') return { valid: false, reason: 'type is invalid' };
         if (delegateBody.version !== 1) return { valid: false, reason: 'version is invalid' };
-        if (!/^0x[a-fA-F0-9]{40}$/.test(delegateBody.issuerAddress ?? '')) return { valid: false, reason: 'issuerAddress is invalid' };
-        if (delegateBody.avatarAddress !== undefined && !/^0x[a-fA-F0-9]{40}$/.test(delegateBody.avatarAddress)) return { valid: false, reason: 'avatarAddress is invalid' };
-        if (!/^0x[a-fA-F0-9]{64}$/.test(delegateBody.domainHash ?? '')) return { valid: false, reason: 'domainHash is invalid' };
-        if (!Array.isArray(delegateBody.allowedOperations) || delegateBody.allowedOperations.length === 0) return { valid: false, reason: 'allowedOperations is invalid' };
-        if (!Array.isArray(delegateBody.allowedResources) || delegateBody.allowedResources.length === 0) return { valid: false, reason: 'allowedResources is invalid' };
+        if (!isHexAddress(issuerAddress)) return { valid: false, reason: 'issuerAddress is invalid' };
+        if (!isHexAddress(expectedIssuerAddress)) return { valid: false, reason: 'expectedIssuerAddress is invalid' };
+        if (issuerAddress.toLowerCase() !== expectedIssuerAddress.toLowerCase()) return { valid: false, reason: 'issuer address mismatch' };
+        if (delegateBody.avatarAddress !== undefined && !isHexAddress(delegateBody.avatarAddress)) return { valid: false, reason: 'avatarAddress is invalid' };
+        if (typeof domainHash !== 'string' || !/^0x[a-fA-F0-9]{64}$/.test(domainHash)) return { valid: false, reason: 'domainHash is invalid' };
+        if (typeof nonce !== 'string' || !/^0x[a-fA-F0-9]{64}$/.test(nonce)) return { valid: false, reason: 'nonce is invalid' };
+        if (delegateBody.delegateId !== mintDelegateId(issuerAddress, domainHash, nonce)) return { valid: false, reason: 'delegateId is invalid' };
+        if (!isScopeList(delegateBody.allowedOperations)) return { valid: false, reason: 'allowedOperations is invalid' };
+        if (!isScopeList(delegateBody.allowedResources)) return { valid: false, reason: 'allowedResources is invalid' };
         if (!['any-signed-bot', 'address-set'].includes(delegateBody.botPolicy)) return { valid: false, reason: 'botPolicy is invalid' };
-        if (!delegateBody.actionIndexPolicy || !Number.isInteger(delegateBody.actionIndexPolicy.min) || delegateBody.actionIndexPolicy.min < 0 || !Number.isInteger(delegateBody.actionIndexPolicy.max) || delegateBody.actionIndexPolicy.max < delegateBody.actionIndexPolicy.min) return { valid: false, reason: 'actionIndexPolicy is invalid' };
-        if (!Number.isInteger(delegateBody.maxMints) || delegateBody.maxMints < 1) return { valid: false, reason: 'maxMints is invalid' };
-        if (!Number.isInteger(delegateBody.maxUsesPerAction) || delegateBody.maxUsesPerAction < 1) return { valid: false, reason: 'maxUsesPerAction is invalid' };
-        if (!/^0x[a-fA-F0-9]{64}$/.test(delegateBody.nonce ?? '')) return { valid: false, reason: 'nonce is invalid' };
-        if (delegateBody.legitimacyRef !== undefined) {
-            if (!delegateBody.legitimacyRef || typeof delegateBody.legitimacyRef.legitimacyId !== 'string') return { valid: false, reason: 'legitimacyRef is invalid' };
-            if (delegateBody.legitimacyRef.stateVersion !== undefined && (!Number.isInteger(delegateBody.legitimacyRef.stateVersion) || delegateBody.legitimacyRef.stateVersion < 1)) return { valid: false, reason: 'legitimacyRef stateVersion is invalid' };
-            if (delegateBody.legitimacyRef.stateHash !== undefined && !/^0x[a-fA-F0-9]{64}$/.test(delegateBody.legitimacyRef.stateHash)) return { valid: false, reason: 'legitimacyRef stateHash is invalid' };
+        if (delegateBody.botPolicy === 'address-set' || allowedBotAddresses !== undefined) {
+            if (!Array.isArray(allowedBotAddresses) || (delegateBody.botPolicy === 'address-set' && allowedBotAddresses.length === 0)) return { valid: false, reason: 'allowedBotAddresses is invalid' };
+            for (const address of allowedBotAddresses) {
+                if (!isHexAddress(address)) return { valid: false, reason: 'allowedBotAddresses is invalid' };
+            }
         }
-        if (typeof delegateBody.issuedAt !== 'string') return { valid: false, reason: 'issuedAt is invalid' };
-        if (!/^0x[a-fA-F0-9]{130}$/.test(issuerSignature ?? '')) return { valid: false, reason: 'issuerSignature is invalid' };
+        if (!actionIndexPolicy || Array.isArray(actionIndexPolicy) || !Object.hasOwn(actionIndexPolicy, 'min') || !Object.hasOwn(actionIndexPolicy, 'max') ||
+            !Number.isSafeInteger(actionIndexPolicy.min) || actionIndexPolicy.min < 0 || !Number.isSafeInteger(actionIndexPolicy.max) || actionIndexPolicy.max < actionIndexPolicy.min) {
+            return { valid: false, reason: 'actionIndexPolicy is invalid' };
+        }
+        if (!Number.isSafeInteger(delegateBody.maxMints) || delegateBody.maxMints < 1) return { valid: false, reason: 'maxMints is invalid' };
+        if (!Number.isSafeInteger(delegateBody.maxUsesPerAction) || delegateBody.maxUsesPerAction < 1) return { valid: false, reason: 'maxUsesPerAction is invalid' };
+        if (!timeWindow || typeof timeWindow !== 'object' || Array.isArray(timeWindow) ||
+            !Object.hasOwn(timeWindow, 'notBefore') || !Object.hasOwn(timeWindow, 'notAfter')) return { valid: false, reason: 'timeWindow is invalid' };
+        const { notBefore, notAfter } = timeWindow;
+        if ((notBefore !== null && !Number.isSafeInteger(notBefore)) || (notAfter !== null && !Number.isSafeInteger(notAfter)) ||
+            (notBefore !== null && notAfter !== null && notAfter <= notBefore)) return { valid: false, reason: 'timeWindow is invalid' };
+        if (legitimacyRef !== undefined) {
+            if (!legitimacyRef || typeof legitimacyRef !== 'object' || Array.isArray(legitimacyRef) || !Object.hasOwn(legitimacyRef, 'legitimacyId') || !isNonblankString(legitimacyRef.legitimacyId)) return { valid: false, reason: 'legitimacyRef is invalid' };
+            if (legitimacyRef.required !== undefined && typeof legitimacyRef.required !== 'boolean') return { valid: false, reason: 'legitimacyRef required is invalid' };
+            if (legitimacyRef.policyId !== undefined && !isNonblankString(legitimacyRef.policyId)) return { valid: false, reason: 'legitimacyRef policyId is invalid' };
+            if (legitimacyRef.stateVersion !== undefined && (!Number.isSafeInteger(legitimacyRef.stateVersion) || legitimacyRef.stateVersion < 1)) return { valid: false, reason: 'legitimacyRef stateVersion is invalid' };
+            if (legitimacyRef.stateHash !== undefined && (typeof legitimacyRef.stateHash !== 'string' || !LOWER_HEX_32.test(legitimacyRef.stateHash))) return { valid: false, reason: 'legitimacyRef stateHash is invalid' };
+        }
+        if (typeof delegateBody.issuedAt !== 'string' || !Number.isFinite(Date.parse(delegateBody.issuedAt))) return { valid: false, reason: 'issuedAt is invalid' };
+        if (typeof issuerSignature !== 'string' || !/^0x[a-fA-F0-9]{128}1[bBcC]$/.test(issuerSignature)) return { valid: false, reason: 'issuerSignature is invalid' };
         const hash = keccak_256(_prefix(_b, encoder.encode(canonicalJSON(delegateBody))));
         const sHex = issuerSignature.slice(2);
         const rec = Number.parseInt(sHex.slice(128, 130), 16) - 27;
@@ -369,29 +435,29 @@ export function verifyMintDelegate(delegate, expectedIssuerAddress) {
  */
 export function buildMintRequest(botSeed, delegate, input) {
     if (!(botSeed instanceof Uint8Array) || botSeed.length !== 32) throw new Error('botSeed must be a 32-byte Uint8Array');
-    const botAddress = _seedAddr(botSeed);
-    const { agentId, operation, resources, actionIndex, maxUses, timeWindow, nonce, requestedAt, legitimacyId } = input;
-    const requestId = `ae-request-${contentHash({ botAddress, delegateId: delegate.delegateId, nonce }).slice(2, 18)}`;
-    const { issuerSignature, ...delegateBody } = delegate;
-    const delegateHash = contentHash(canonicalJSON(delegateBody));
-    const requestBody = {
-        type: 'agentenvelope.mintRequest',
-        version: 1,
-        requestId,
-        delegateId: delegate.delegateId,
-        delegateHash,
-        botAddress,
-        agentId,
-        operation,
-        resources,
-        actionIndex,
-        maxUses,
-        timeWindow,
-        nonce,
-        requestedAt,
-        ...(legitimacyId !== undefined ? { legitimacyId } : {}),
-    };
     try {
+        const botAddress = _seedAddr(botSeed);
+        const { agentId, operation, resources, actionIndex, maxUses, timeWindow, nonce, requestedAt, legitimacyId } = input;
+        const requestId = mintRequestId(botAddress, delegate.delegateId, nonce);
+        const { issuerSignature, ...delegateBody } = delegate;
+        const delegateHash = contentHash(canonicalJSON(delegateBody));
+        const requestBody = {
+            type: 'agentenvelope.mintRequest',
+            version: 1,
+            requestId,
+            delegateId: delegate.delegateId,
+            delegateHash,
+            botAddress,
+            agentId,
+            operation,
+            resources,
+            actionIndex,
+            maxUses,
+            timeWindow,
+            nonce,
+            requestedAt,
+            ...(legitimacyId !== undefined ? { legitimacyId } : {}),
+        };
         const hash = keccak_256(_prefix(_c, encoder.encode(canonicalJSON(requestBody))));
         const sig = secp256k1.sign(hash, _seedToKey(botSeed));
         const botSignature = `0x${sig.r.toString(16).padStart(64, '0')}${sig.s.toString(16).padStart(64, '0')}${(sig.recovery + 27).toString(16).padStart(2, '0')}`;
@@ -403,7 +469,7 @@ export function buildMintRequest(botSeed, delegate, input) {
 
 /**
  * Verify a mint request without consulting external state.
- * This checks delegate issuer signature, bot signature, bot policy,
+ * This checks the v1 request identity, delegate issuer signature, bot signature, bot policy,
  * operation/resource bounds, indexes, maxUses, and time-window containment.
  * Nonce replay and maxMints counters need governed state.
  *
@@ -426,32 +492,55 @@ export function verifyMintRequest(request, delegate) {
         if (delegate.timeWindow.notBefore !== null && now < delegate.timeWindow.notBefore) return { valid: false, reason: 'delegate not yet active' };
         if (delegate.timeWindow.notAfter !== null && now > delegate.timeWindow.notAfter) return { valid: false, reason: 'delegate expired' };
         const { botSignature, ...requestBody } = request;
+        const { type, version, requestId, delegateId, botAddress, agentId, nonce, requestedAt, legitimacyId } = requestBody;
+        if (type !== 'agentenvelope.mintRequest') return { valid: false, reason: 'mint request type is invalid' };
+        if (version !== 1) return { valid: false, reason: 'mint request version is invalid' };
+        if (!isHexAddress(botAddress)) return { valid: false, reason: 'botAddress is invalid' };
+        if (!isNonblankString(agentId)) return { valid: false, reason: 'agentId is invalid' };
+        if (!isNonblankString(nonce)) return { valid: false, reason: 'nonce is invalid' };
+        if (typeof requestedAt !== 'string' || !Number.isFinite(Date.parse(requestedAt))) return { valid: false, reason: 'requestedAt is invalid' };
+        if (legitimacyId !== undefined && !isNonblankString(legitimacyId)) return { valid: false, reason: 'legitimacyId is invalid' };
+        if (!isNonblankString(delegateId) || delegateId !== delegateBody.delegateId) return { valid: false, reason: 'delegateId mismatch' };
+        if (requestId !== mintRequestId(botAddress, delegateId, nonce)) return { valid: false, reason: 'requestId mismatch' };
         const rHash = keccak_256(_prefix(_c, encoder.encode(canonicalJSON(requestBody))));
         const rHex = botSignature.slice(2);
         const rRec = Number.parseInt(rHex.slice(128, 130), 16) - 27;
         const rSig = secp256k1.Signature.fromCompact(rHex.slice(0, 128)).addRecoveryBit(rRec);
         const rPub = rSig.recoverPublicKey(rHash).toRawBytes(false);
         const recoveredBot = `0x${bytesToHex(keccak_256(rPub.slice(1)).slice(-20))}`;
-        if (recoveredBot.toLowerCase() !== request.botAddress.toLowerCase()) return { valid: false, reason: 'bot signature invalid' };
+        if (recoveredBot.toLowerCase() !== botAddress.toLowerCase()) return { valid: false, reason: 'bot signature invalid' };
         if (delegate.botPolicy === 'address-set') {
             if (!Array.isArray(delegate.allowedBotAddresses) || delegate.allowedBotAddresses.length === 0) return { valid: false, reason: 'address-set policy requires allowedBotAddresses' };
             if (!delegate.allowedBotAddresses.some((a) => a.toLowerCase() === recoveredBot.toLowerCase())) return { valid: false, reason: 'bot address not in allowed set' };
         }
-        if (request.delegateHash.toLowerCase() !== contentHash(canonicalJSON(delegateBody)).toLowerCase()) return { valid: false, reason: 'delegateHash mismatch' };
-        if (delegate.legitimacyRef?.required === true && request.legitimacyId !== delegate.legitimacyRef.legitimacyId) return { valid: false, reason: 'legitimacyId mismatch' };
+        if (typeof requestBody.delegateHash !== 'string' || requestBody.delegateHash.toLowerCase() !== contentHash(canonicalJSON(delegateBody))) return { valid: false, reason: 'delegateHash mismatch' };
+        if (delegate.legitimacyRef?.required === true && legitimacyId !== delegate.legitimacyRef.legitimacyId) return { valid: false, reason: 'legitimacyId mismatch' };
         if (!delegate.allowedOperations.includes(request.operation)) return { valid: false, reason: 'operation not allowed' };
-        for (const resource of request.resources) {
+        const { resources, actionIndex, timeWindow } = requestBody;
+        if (!Array.isArray(resources) || resources.length === 0) return { valid: false, reason: 'request must name at least one resource' };
+        for (const resource of resources) {
+            if (typeof resource !== 'string' || resource.trim().length === 0) return { valid: false, reason: 'request resources must be nonblank strings' };
             const pfx = resource.split(':')[0];
             if (!delegate.allowedResources.some((r) => r === resource || r === `${pfx}:*` || r === '*')) return { valid: false, reason: `resource not allowed: ${resource}` };
         }
-        if (request.actionIndex < delegate.actionIndexPolicy.min || request.actionIndex > delegate.actionIndexPolicy.max) return { valid: false, reason: 'actionIndex out of policy range' };
+        if (!Number.isSafeInteger(actionIndex) || actionIndex < 0) return { valid: false, reason: 'actionIndex must be a non-negative safe integer' };
+        if (actionIndex < delegate.actionIndexPolicy.min || actionIndex > delegate.actionIndexPolicy.max) return { valid: false, reason: 'actionIndex out of policy range' };
+        if (!Number.isSafeInteger(delegate.maxUsesPerAction) || delegate.maxUsesPerAction < 1) return { valid: false, reason: 'maxUsesPerAction is invalid' };
+        if (!Number.isSafeInteger(request.maxUses) || request.maxUses < 1) return { valid: false, reason: 'maxUses must be a positive safe integer' };
         if (request.maxUses > delegate.maxUsesPerAction) return { valid: false, reason: 'maxUses exceeds delegate limit' };
-        const { notBefore: dNB, notAfter: dNA } = delegate.timeWindow;
-        const { notBefore: rNB, notAfter: rNA } = request.timeWindow;
-        if (dNB !== null && rNB !== null && rNB < dNB) return { valid: false, reason: 'request timeWindow starts before delegate' };
-        if (dNA !== null && !Number.isSafeInteger(rNA)) return { valid: false, reason: 'delegate expiry requires a request notAfter timestamp' };
-        if (dNA !== null && rNA > dNA) return { valid: false, reason: 'request timeWindow ends after delegate' };
-        if (dNA !== null && rNB !== null && rNB > dNA) return { valid: false, reason: 'request timeWindow outside delegate' };
+        if (!timeWindow || typeof timeWindow !== 'object' || Array.isArray(timeWindow) ||
+            !Object.hasOwn(timeWindow, 'notBefore') || !Object.hasOwn(timeWindow, 'notAfter')) {
+            return { valid: false, reason: 'request timeWindow must include notBefore and notAfter' };
+        }
+        const { notBefore, notAfter } = timeWindow;
+        if (notBefore !== null && !Number.isSafeInteger(notBefore)) return { valid: false, reason: 'request notBefore must be a timestamp or null' };
+        if (notAfter !== null && !Number.isSafeInteger(notAfter)) return { valid: false, reason: 'request notAfter must be a timestamp or null' };
+        if (notBefore !== null && notAfter !== null && notAfter <= notBefore) return { valid: false, reason: 'request timeWindow end must be after its start' };
+        const parent = delegate.timeWindow;
+        if (parent.notBefore !== null && notBefore === null) return { valid: false, reason: 'delegate start requires a request notBefore timestamp' };
+        if (parent.notBefore !== null && notBefore < parent.notBefore) return { valid: false, reason: 'request timeWindow starts before delegate' };
+        if (parent.notAfter !== null && notAfter === null) return { valid: false, reason: 'delegate expiry requires a request notAfter timestamp' };
+        if (parent.notAfter !== null && notAfter > parent.notAfter) return { valid: false, reason: 'request timeWindow ends after delegate' };
         return { valid: true };
     } catch (err) {
         return { valid: false, reason: err instanceof Error ? err.message : 'verification failed' };
@@ -484,11 +573,12 @@ export function deriveMintMaterial(identityRoot, domain) {
  */
 export function mintActionCapability(mintMaterial, delegate, request) {
     if (!(mintMaterial instanceof Uint8Array) || mintMaterial.length !== 32) throw new Error('mintMaterial must be a 32-byte Uint8Array');
-    const { issuerSignature, ...delegateBody } = delegate;
-    const { botSignature, ...requestBody } = request;
-    const delegateHash = contentHash(canonicalJSON(delegateBody));
-    const actionSeed = hkdf(sha256, mintMaterial, _s, encoder.encode(canonicalJSON({ purpose: 'remote-mint', delegateHash, mintRequest: requestBody })), 32);
+    let actionSeed;
     try {
+        const { issuerSignature, ...delegateBody } = delegate;
+        const { botSignature, ...requestBody } = request;
+        const delegateHash = contentHash(canonicalJSON(delegateBody));
+        actionSeed = hkdf(sha256, mintMaterial, _s, encoder.encode(canonicalJSON({ purpose: 'remote-mint', delegateHash, mintRequest: requestBody })), 32);
         return {
             type: 'agentenvelope.agentCapability',
             version: 1,
@@ -501,7 +591,7 @@ export function mintActionCapability(mintMaterial, delegate, request) {
             actionSeedHex: bytesToHex(actionSeed),
         };
     } finally {
-        actionSeed.fill(0);
+        actionSeed?.fill(0);
         mintMaterial.fill(0);
     }
 }
@@ -535,8 +625,8 @@ export function verifyRecord(record, { payload, signature, actionIndex, expected
         const domainCanonicalMatches = domain.domainInfo && domain.canonicalDomainInfo ? domain.canonicalDomainInfo === canonicalJSON(domain.domainInfo) : true;
         const domainHashConsistent = domain.canonicalDomainInfo ? domainHashWellFormed && domain.domainHash === contentHash(domain.canonicalDomainInfo) : domainHashWellFormed;
         const domainHashMatches = domainHashWellFormed && envelopeDomain.domainHash === domain.domainHash;
-        const domainIdMatches = typeof recordDomainId === 'string' && envelopeDomain.domainId === recordDomainId;
-        const actionEnvelopeShape = _validateActionEnvelope(record.actionEnvelope);
+        const domainIdMatches = typeof recordDomainId === 'string' && recordDomainId.trim().length > 0 && envelopeDomain.domainId === recordDomainId;
+        const actionEnvelopeShape = _validateActionEnvelope(record.actionEnvelope, record.agentId);
         const recordActive = record.status === 'active';
         const actionIndexMatches = record.actionEnvelope.actionIndex === actionIndex;
         const canonicalActionEnvelopeMatches = record.canonicalActionEnvelope === canonicalJSON(record.actionEnvelope);

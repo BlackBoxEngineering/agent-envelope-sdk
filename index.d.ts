@@ -1,5 +1,7 @@
 // AgentEnvelope SDK — worker/bot-side types only.
 
+import type { SovereignPublicActionRecord } from './avatar.js';
+
 export type DecayMode = 'NONE' | 'TIME' | 'ACTION' | 'BOTH';
 
 export interface TimeWindow {
@@ -190,7 +192,7 @@ export function hexToBytes(value: string): Uint8Array;
 export function signAction(actionSeed: Uint8Array, message: unknown): string;
 export function verifyAction(input: { message: unknown; signature: string; expectedAddress: string }): VerifyActionResult;
 export function recoverActionAddress(message: unknown, signature: string): string;
-export function verifyRecord(record: PublicActionRecord, input: { payload: unknown; signature: string; actionIndex: number; expectedActionEnvelopeHash?: string }): VerifyRecordResult;
+export function verifyRecord(record: PublicActionRecord | SovereignPublicActionRecord, input: { payload: unknown; signature: string; actionIndex: number; expectedActionEnvelopeHash?: string }): VerifyRecordResult;
 export function buildMintDelegate(domainSeed: Uint8Array, input: MintDelegateInput): MintDelegate;
 export function verifyMintDelegate(delegate: MintDelegate, expectedIssuerAddress: string): MintVerifyResult;
 export function buildMintRequest(botSeed: Uint8Array, delegate: MintDelegate, input: MintRequestInput): MintRequest;

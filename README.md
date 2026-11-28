@@ -159,6 +159,14 @@ const capability = mintActionCapability(
 );
 ```
 
+The direct envelope builder lowercases names and sorts and deduplicates resources. For a delegated
+mint, use the operation exactly as granted (for example, `pickUp`) and keep the signed resource
+order when creating the public record. [V1 identifier rules](./spec/agent-envelope-v1.md#identifier-rules)
+
+For offline mint admission, first check a newly received delegate with
+`verifyMintDelegate(delegate, expectedIssuerAddress)`, using the domain address your application
+trusts. Then use `verifyMintRequest(request, delegate)` to check the bot signature and requested scope.
+
 `legitimacyId` is optional signed context in the SDK. This keeps sovereign/offline use fully
 decentralised: local builders and verifiers do not need AgentEnvelope hosted governance. When a
 hosted delegate contains `legitimacyRef.required === true`, the hosted mint route requires the bot
@@ -173,8 +181,11 @@ For named workers or regulated deployments, issue delegates with `botPolicy: 'ad
 ### Verify a hosted attestation
 
 When the hosted verifier is provisioned with an attestation key, verify reports and mint receipts
-carry an `attestation`. Pin the published attester address out-of-band and confirm it — a receipt
-with no `attestation` is still a complete, independently verifiable result.
+carry an `attestation`. Pin the published attester address out-of-band and pass the report returned
+by the hosted client directly to `verifyReceipt`. A valid attestation authenticates the reported
+decision, including a denial. New verification receipts also cover any returned witness fields.
+Older hosted responses could append witness information after signing, so their attestations cover
+only the original verification report.
 
 ```js
 import { verifyReceipt } from 'agent-envelope-sdk';

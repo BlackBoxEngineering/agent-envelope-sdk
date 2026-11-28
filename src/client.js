@@ -80,7 +80,10 @@ export class AgentEnvelopeClient {
             method: 'POST',
             body: JSON.stringify({ agentId, actionIndex, payload, signature, expectedActionEnvelopeHash }),
         });
-        if (report && report.type === 'agentenvelope.sovereignVerificationReport') report.type = 'agentenvelope.verificationReport';
+        // The signed type is part of the receipt. Only unsigned reports use the legacy client alias.
+        if (report?.type === 'agentenvelope.sovereignVerificationReport' && !report.attestation) {
+            return { ...report, type: 'agentenvelope.verificationReport' };
+        }
         return report;
     }
 

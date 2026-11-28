@@ -9,6 +9,7 @@ import { hkdf } from '@noble/hashes/hkdf';
 import { sha256 } from '@noble/hashes/sha256';
 
 import * as packageSdk from 'agent-envelope-sdk';
+import { buildActionEnvelope } from 'agent-envelope-sdk/avatar';
 import * as rootSdk from '../src/index.js';
 import {
     buildMintDelegate,
@@ -17,6 +18,7 @@ import {
     contentHash,
     deriveMintMaterial,
     hexToBytes,
+    isAuthorityLegitimate,
     mintActionCapability,
     recoverActionAddress,
     seedAddress,
@@ -36,6 +38,17 @@ const FIXED_NOW = Date.parse('2026-08-17T12:00:00.000Z');
 const ROOT_SOURCE = await readFile(new URL('../src/index.js', import.meta.url), 'utf8');
 const PACKAGE_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const encoder = new TextEncoder();
+
+test('the action envelope builder requires an explicit v1 decay mode', () => {
+    const { agentId, actionIndex, operation, resources } = vector.action.envelope;
+    const input = { agentId, actionIndex, operation, resources, notBefore: 0, notAfter: 1, maxUses: 1 };
+    for (const decayMode of ['NONE', 'TIME', 'ACTION', 'BOTH']) {
+        assert.equal(buildActionEnvelope(vector.domain, { ...input, decayMode }).decayPolicy.mode, decayMode);
+    }
+    for (const decayMode of ['TIEM', 'time', '', null, undefined]) {
+        assert.throws(() => buildActionEnvelope(vector.domain, { ...input, decayMode }), /Unknown decay mode/);
+    }
+});
 
 function withFixedNow(fn) {
     const originalNow = Date.now;
@@ -195,6 +208,63 @@ test('verifyRecord fails closed on canonical envelope and hash tampering', () =>
     assert.equal(changedHashReport.checks.actionEnvelopeHashConsistent, false);
 });
 
+test('verifyRecord checks the inner envelope type, version and agent identity', () => {
+    for (const [field, value, reason] of [
+        ['type', undefined, 'action envelope type is invalid'],
+        ['type', 'agentenvelope.mintDelegate', 'action envelope type is invalid'],
+        ['version', undefined, 'action envelope version is invalid'],
+        ['version', '1', 'action envelope version is invalid'],
+        ['agentId', undefined, 'action envelope agent id is invalid'],
+        ['agentId', '   ', 'action envelope agent id is invalid'],
+        ['agentId', 'different-agent', 'agent id mismatch'],
+    ]) {
+        const record = publicActionRecord();
+        if (value === undefined) delete record.actionEnvelope[field];
+        else record.actionEnvelope[field] = value;
+        expectRecordInvalid(refreshRecordEnvelope(record), reason);
+    }
+    const record = publicActionRecord();
+    delete record.agentId;
+    expectRecordInvalid(record, 'agent id mismatch');
+});
+
+test('verifyRecord requires a nonblank domain id even when both ids agree', () => {
+    for (const domainId of ['', '  ']) {
+        const record = publicActionRecord();
+        record.domain = { domainId, domainHash: record.domain.domainHash };
+        record.actionEnvelope.domain.domainId = domainId;
+        expectRecordInvalid(refreshRecordEnvelope(record), 'domain id mismatch');
+    }
+});
+
+test('verifyRecord requires a named operation and a nonblank string for every resource', () => {
+    for (const operation of ['', '  ', null]) {
+        const record = publicActionRecord();
+        record.actionEnvelope.operation = operation;
+        expectRecordInvalid(refreshRecordEnvelope(record), 'operation is invalid');
+    }
+    for (const resources of [[], 'channel:support', ['channel:support', '  '], [''], [null], [1]]) {
+        const record = publicActionRecord();
+        record.actionEnvelope.resources = resources;
+        expectRecordInvalid(refreshRecordEnvelope(record), 'resources are invalid');
+    }
+});
+
+test('verifyRecord requires explicit time bounds and maxUses in each decay mode', () => {
+    for (const mode of ['NONE', 'TIME', 'ACTION', 'BOTH']) {
+        for (const field of ['notBefore', 'notAfter']) {
+            const record = publicActionRecord();
+            record.actionEnvelope.decayPolicy.mode = mode;
+            delete record.actionEnvelope.timeWindow[field];
+            expectRecordInvalid(refreshRecordEnvelope(record), 'timeWindow must include notBefore and notAfter');
+        }
+        const record = publicActionRecord();
+        record.actionEnvelope.decayPolicy.mode = mode;
+        delete record.actionEnvelope.limits.maxUses;
+        expectRecordInvalid(refreshRecordEnvelope(record), 'maxUses is required');
+    }
+});
+
 test('verifyRecord enforces domain binding, time windows, limits, and required fields', () => {
     const domainHashMismatch = refreshRecordEnvelope(publicActionRecord());
     domainHashMismatch.actionEnvelope.domain.domainHash = `0x${'1'.repeat(64)}`;
@@ -316,7 +386,8 @@ test('v1 remote mint delegation vector matches exported SDK behavior', () => {
 
     assert.deepEqual(verifyMintDelegate(mint.delegate, mint.delegate.issuerAddress), { valid: true });
 
-    const request = buildMintRequest(hexToBytes(vector.seeds.botSeedHex), mint.delegate, {
+    const botSeed = hexToBytes(vector.seeds.botSeedHex);
+    const request = buildMintRequest(botSeed, mint.delegate, {
         agentId: mint.request.agentId,
         operation: mint.request.operation,
         resources: mint.request.resources,
@@ -328,13 +399,144 @@ test('v1 remote mint delegation vector matches exported SDK behavior', () => {
     });
 
     assert.deepEqual(request, mint.request);
+    assert.deepEqual(botSeed, new Uint8Array(32));
     assert.deepEqual(withFixedNow(() => verifyMintRequest(mint.request, mint.delegate)), { valid: true });
 
     const capability = mintActionCapability(mintMaterial, mint.delegate, mint.request);
+    assert.deepEqual(mintMaterial, new Uint8Array(32));
     assert.equal(capability.agentAddress, mint.remoteCapability.agentAddress);
     assert.equal(capability.actionSeedHex, mint.remoteCapability.actionSeedHex);
     assert.equal(signAction(hexToBytes(capability.actionSeedHex), mint.remotePayload), mint.remoteSignature);
     assert.equal(recoverActionAddress(mint.remotePayload, mint.remoteSignature), mint.remoteRecoveredAddress);
+});
+
+test('mint helpers clear their supplied key buffers on early errors', () => {
+    const { delegate, request, mintMaterialHex } = vector.mintDelegation;
+    const zeroed = new Uint8Array(32);
+    const domainSeed = deriveDomainSeed();
+    assert.throws(() => buildMintDelegate(domainSeed, { ...delegate, avatarAddress: '' }), /avatarAddress/);
+    assert.deepEqual(domainSeed, zeroed);
+
+    const botSeed = hexToBytes(vector.seeds.botSeedHex);
+    const mintMaterial = hexToBytes(mintMaterialHex);
+    const invalidDelegate = { ...delegate, domainHash: undefined };
+    assert.throws(() => buildMintRequest(botSeed, invalidDelegate, request), /JSON-serializable/);
+    assert.deepEqual(botSeed, zeroed);
+    assert.throws(() => mintActionCapability(mintMaterial, invalidDelegate, request), /JSON-serializable/);
+    assert.deepEqual(mintMaterial, zeroed);
+});
+
+test('verifyMintDelegate accepts signed finite, one-sided and perpetual grants offline', () => {
+    const base = vector.mintDelegation.delegate;
+    for (const timeWindow of [
+        { notBefore: 0, notAfter: 1 },
+        { notBefore: null, notAfter: 1 },
+        { notBefore: 1, notAfter: null },
+        { notBefore: null, notAfter: null },
+    ]) {
+        const delegate = buildMintDelegate(deriveDomainSeed(), {
+            ...base, timeWindow, botPolicy: 'any-signed-bot',
+            allowedOperations: ['site.custom-operation'], allowedResources: ['*'],
+            actionIndexPolicy: { min: 0, max: 0 }, maxMints: 1, maxUsesPerAction: 1,
+            legitimacyRef: { legitimacyId: 'site-policy', required: false },
+        });
+        const issuerPin = '0x' + base.issuerAddress.slice(2).toUpperCase();
+        assert.deepEqual(verifyMintDelegate(delegate, issuerPin), { valid: true });
+    }
+});
+
+test('verifyMintDelegate checks scope, limits and legitimacy even when signed by the domain', () => {
+    const base = vector.mintDelegation.delegate;
+    for (const [field, values] of [
+        ['allowedOperations', [[], ['ok', ' '], [null]]],
+        ['allowedResources', [['*', ''], ['store:184', 1]]],
+        ['actionIndexPolicy', [{ min: 0 }, { min: '0', max: 1 }, { min: 2, max: 1 }]],
+        ['maxMints', [0, '1', null]],
+        ['maxUsesPerAction', [0, '1', null]],
+        ['timeWindow', [null, {}, { notBefore: null }, { notAfter: null },
+            { notBefore: '', notAfter: null }, { notBefore: null, notAfter: '1' },
+            { notBefore: 2, notAfter: 1 }, { notBefore: 1, notAfter: 1 }]],
+        ['issuedAt', ['', 'not-a-date']],
+        ['legitimacyRef', [{}, { legitimacyId: '  ' }]],
+    ]) {
+        for (const value of values) {
+            const delegate = buildMintDelegate(deriveDomainSeed(), { ...base, [field]: value });
+            assert.deepEqual(verifyMintDelegate(delegate, base.issuerAddress), { valid: false, reason: field + ' is invalid' });
+        }
+    }
+    for (const [field, value] of [
+        ['required', 'true'], ['policyId', ' '], ['stateVersion', 0],
+        ['stateHash', '0x' + 'AB'.repeat(32)],
+    ]) {
+        const legitimacyRef = { legitimacyId: 'site-policy', [field]: value };
+        const delegate = buildMintDelegate(deriveDomainSeed(), { ...base, legitimacyRef });
+        assert.deepEqual(verifyMintDelegate(delegate, base.issuerAddress), { valid: false, reason: 'legitimacyRef ' + field + ' is invalid' });
+    }
+});
+
+test('verifyMintDelegate validates the derived ID, pinned issuer and wire field types', () => {
+    const base = vector.mintDelegation.delegate;
+    const otherAddress = vector.mintDelegation.botAddress;
+    assert.deepEqual(verifyMintDelegate(base, otherAddress), { valid: false, reason: 'issuer address mismatch' });
+    assert.deepEqual(verifyMintDelegate({ ...base, issuerAddress: otherAddress }, base.issuerAddress), { valid: false, reason: 'issuer address mismatch' });
+    assert.deepEqual(verifyMintDelegate(base, undefined), { valid: false, reason: 'expectedIssuerAddress is invalid' });
+    for (const [field, values] of [
+        ['delegateId', [undefined, 'ae-delegate-0000000000000000']],
+        ['issuerAddress', [[base.issuerAddress]]], ['avatarAddress', [[otherAddress]]],
+        ['domainHash', [[base.domainHash]]], ['nonce', [[base.nonce]]],
+        ['allowedBotAddresses', [undefined, [], [otherAddress, ''], [[otherAddress]]]],
+        ['actionIndexPolicy', [{ min: 0, max: Number.MAX_SAFE_INTEGER + 1 }]],
+        ['maxMints', [Number.MAX_SAFE_INTEGER + 1]], ['timeWindow', [undefined]],
+        ['issuerSignature', [[base.issuerSignature], base.issuerSignature.slice(0, -2) + '00']],
+    ]) {
+        for (const value of values) {
+            const delegate = { ...base, [field]: value };
+            if (value === undefined) delete delegate[field];
+            assert.deepEqual(verifyMintDelegate(delegate, base.issuerAddress), { valid: false, reason: field + ' is invalid' });
+        }
+    }
+});
+
+test('mint request identity hashes the exact nonce string and checks the v1 IDs', () => {
+    const { delegate, request } = vector.mintDelegation;
+    const uuidRequest = buildMintRequest(hexToBytes(vector.seeds.botSeedHex), delegate, {
+        ...request, nonce: '920f4dbb-3bb3-4b0b-b03d-85f209b055af',
+    });
+    const opaqueRequests = ['Run-184.A', 'run-184.a'].map((nonce) =>
+        buildMintRequest(hexToBytes(vector.seeds.botSeedHex), delegate, { ...request, nonce }));
+    assert.notEqual(opaqueRequests[0].requestId, opaqueRequests[1].requestId);
+    assert.notEqual(uuidRequest.requestId, request.requestId);
+    withFixedNow(() => {
+        for (const signed of [request, uuidRequest, ...opaqueRequests]) {
+            assert.deepEqual(verifyMintRequest(signed, delegate), { valid: true });
+        }
+        for (const [field, value, reason] of [
+            ['type', 'agentenvelope.mintDelegate', 'mint request type is invalid'],
+            ['version', 2, 'mint request version is invalid'],
+            ['botAddress', [request.botAddress], 'botAddress is invalid'],
+            ['delegateId', 'ae-delegate-0000000000000000', 'delegateId mismatch'],
+            ['requestId', uuidRequest.requestId, 'requestId mismatch'],
+        ]) {
+            const missing = { ...request };
+            delete missing[field];
+            for (const invalid of [missing, { ...request, [field]: value }]) {
+                assert.deepEqual(verifyMintRequest(invalid, delegate), { valid: false, reason });
+            }
+        }
+    });
+});
+
+test('mint request metadata must remain meaningful even when signed by the permitted bot', () => {
+    const { delegate, request } = vector.mintDelegation;
+    withFixedNow(() => {
+        for (const [field, value] of [
+            ['agentId', '  '], ['nonce', ''], ['nonce', 12], ['requestedAt', 'no date'],
+            ['requestedAt', null], ['legitimacyId', ' '],
+        ]) {
+            const signed = buildMintRequest(hexToBytes(vector.seeds.botSeedHex), delegate, { ...request, [field]: value });
+            assert.deepEqual(verifyMintRequest(signed, delegate), { valid: false, reason: field + ' is invalid' });
+        }
+    });
 });
 
 test('a mint request must respect the delegate expiry, including an open-ended grant', () => {
@@ -419,6 +621,25 @@ test('remote mint path fails closed on delegate, request, and remote signature m
 
     assert.equal(verifyAction({ message: mint.remotePayload, signature: flipHexBit(mint.remoteSignature), expectedAddress: mint.remoteCapability.agentAddress }).valid, false);
     assert.equal(verifyAction({ message: { ...mint.remotePayload, threadId: 'customer-999' }, signature: mint.remoteSignature, expectedAddress: mint.remoteCapability.agentAddress }).valid, false);
+});
+
+test('isAuthorityLegitimate accepts open or future expiry and rejects invalid or elapsed expiry', () => {
+    const state = { type: 'agentenvelope.legitimacyState', version: 1, status: 'legitimate' };
+    withFixedNow(() => {
+        assert.deepEqual(isAuthorityLegitimate(state), { valid: true });
+        assert.deepEqual(isAuthorityLegitimate({ ...state, expiresAt: null }), { valid: true });
+        assert.deepEqual(isAuthorityLegitimate({ ...state, expiresAt: new Date(FIXED_NOW + 1).toISOString() }), { valid: true });
+        for (const time of [FIXED_NOW - 1, FIXED_NOW]) {
+            assert.deepEqual(isAuthorityLegitimate({ ...state, expiresAt: new Date(time).toISOString() }), {
+                valid: false, reason: 'legitimacy policy expired',
+            });
+        }
+        for (const expiresAt of ['', '   ', 'unreadable', false, 0, FIXED_NOW + 1, {}]) {
+            assert.deepEqual(isAuthorityLegitimate({ ...state, expiresAt }), {
+                valid: false, reason: 'legitimacy expiry is invalid',
+            });
+        }
+    });
 });
 
 test('legitimacyRef is signed into delegates and enforced by mint requests', () => {

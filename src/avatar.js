@@ -4,6 +4,7 @@ import { keccak_256 } from '@noble/hashes/sha3';
 import { secp256k1 } from '@noble/curves/secp256k1';
 import { bytesToHex } from '@noble/hashes/utils';
 import { canonicalJSON, contentHash } from './index.js';
+import { DECAY_MODES } from './constants.js';
 
 const encoder = new TextEncoder();
 const SALT = encoder.encode('agentenvelope-v1');
@@ -119,6 +120,7 @@ export function buildActionEnvelope(domain, input) {
 
     if (!Number.isInteger(actionIndex) || actionIndex < 0) throw new Error('Action index must be a non-negative integer');
     if (resources.length === 0) throw new Error('At least one resource is required');
+    if (!Object.values(DECAY_MODES).includes(mode)) throw new Error('Unknown decay mode. Use NONE, TIME, ACTION or BOTH');
     if ((mode === 'TIME' || mode === 'BOTH') && !Number.isFinite(notBefore) && !Number.isFinite(notAfter)) throw new Error('Time decay requires a start or end time');
     if (notBefore !== null && notAfter !== null && notAfter <= notBefore) throw new Error('End time must be after start time');
     if ((mode === 'ACTION' || mode === 'BOTH') && (!Number.isInteger(maxUses) || maxUses === null || maxUses < 1)) throw new Error('Action decay requires a positive maximum use count');

@@ -115,7 +115,9 @@ The signature format MUST be `0x` + 32-byte `r` + 32-byte `s` + 1-byte recovery 
 
 ## Identifier Rules
 
-The following fields MUST be normalized by trimming and lowercasing before canonicalization:
+When constructing a domain with `createDomainInfo` or a direct action envelope with
+`buildActionEnvelope`, the builder MUST trim and lowercase the following fields before
+canonicalization:
 
 - `DomainInfo.namespace`
 - `DomainInfo.domainId`
@@ -124,13 +126,25 @@ The following fields MUST be normalized by trimming and lowercasing before canon
 - `ActionEnvelope.operation`
 - `ActionEnvelope.resources[]`
 
-Identifiers except resources MUST match:
+For these builders, identifiers other than resources MUST match:
 
 ```text
 ^[a-z0-9][a-z0-9._:-]{0,127}$
 ```
 
-Resources MUST be normalized, deduplicated, and sorted before inclusion in an `ActionEnvelope`.
+The direct envelope builder MUST deduplicate and sort the normalized resources before returning
+the envelope.
+
+For delegated minting, the operator chooses the operation spelling in `MintDelegate.allowedOperations`.
+`buildMintRequest` preserves the supplied operation and resource strings, including their case
+and resource array order. The verifier MUST compare the operation exactly and apply the delegate's
+resource matching rules case-sensitively. For example, a delegate granting only `pickUp` permits
+a request for `pickUp` and rejects one for `pickup`.
+
+When registering a public record for an admitted mint request, the envelope MUST carry the same
+agent ID, operation, and resources in the same order as the signed request. A producer that sorts
+its resources must do so before signing the request. When checking an existing record,
+`verifyRecord` hashes the stored envelope with its original strings and array order.
 
 ## Authority Tree
 
@@ -234,7 +248,7 @@ Validation rules:
 - `domain.domainHash` MUST match the selected domain projection.
 - `domain.domainId` MUST match the selected domain projection.
 - `actionIndex` MUST be a non-negative integer.
-- `operation` MUST be one normalized operation identifier.
+- `operation` MUST be a nonblank string and follow the applicable construction rules in [Identifier Rules](#identifier-rules).
 - `resources` MUST contain at least one resource.
 - `TIME` and `BOTH` decay MUST include at least one finite time boundary.
 - `ACTION` and `BOTH` decay MUST include a positive integer `maxUses`.
@@ -475,7 +489,8 @@ A mint verifier MUST:
 4. recover and validate the bot request signature;
 5. verify the recovered bot address equals `request.botAddress`;
 6. enforce `address-set` bot policy when selected;
-7. verify `request.delegateHash` matches the delegate body;
+7. verify `request.delegateId` matches the delegate, recompute `request.requestId` from the signed
+   bot address, delegate ID, and nonce, and verify `request.delegateHash` matches the delegate body;
 8. verify `request.operation` is allowed by the delegate;
 9. verify every requested resource is allowed by exact match, prefix wildcard such as `thread:*`, or `*`;
 10. verify `request.actionIndex` is inside the delegate index range;

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { seedAddress, signReceipt, verifyReceipt } from 'agent-envelope-sdk';
 
 import { AgentEnvelopeApiError, AgentEnvelopeClient } from 'agent-envelope-sdk/client';
 
@@ -101,6 +102,21 @@ test('client unwraps successful API Gateway proxy responses', async () => {
         assert.deepEqual(report, { type: 'agentenvelope.verificationReport', valid: true });
     } finally {
         globalThis.fetch = originalFetch;
+    }
+});
+
+test('client preserves the signed hosted report across direct and API Gateway responses', async (t) => {
+    const key = new Uint8Array(32).fill(3);
+    const pin = seedAddress(key);
+    const client = new AgentEnvelopeClient({ apiKey: 'test-key' });
+    const body = { type: 'agentenvelope.sovereignVerificationReport', version: 1, valid: false, witness: { height: 1 } };
+    const signed = { ...body, attestation: signReceipt(key, body) };
+    for (const wire of [signed, { statusCode: 200, body: JSON.stringify(signed) }]) {
+        const fetch = t.mock.method(globalThis, 'fetch', async () => ({ ok: true, json: async () => structuredClone(wire) }));
+        const report = await client.verifyAction({ agentId: 'agent-test', actionIndex: 0, payload: {}, signature: 'test' });
+        assert.deepEqual(report, signed);
+        assert.equal(verifyReceipt(report, pin).valid, true);
+        fetch.mock.restore();
     }
 });
 
