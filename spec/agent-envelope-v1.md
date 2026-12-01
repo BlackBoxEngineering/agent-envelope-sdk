@@ -69,6 +69,10 @@ All derivation, content hash, and signing inputs MUST use canonical JSON:
 - normal JSON encoding for primitives;
 - no added whitespace.
 
+The JavaScript SDK rejects `Date`, `Map`, and `Set` inputs, including nested values.
+Pass timestamps as ISO strings or integer timestamps and represent collections explicitly
+as JSON objects or arrays before hashing or signing.
+
 To avoid cross-runtime numeric ambiguity, v1 derivation, content hash, and signing inputs MUST NOT
 contain floating-point JSON numbers. Numeric values in those inputs MUST be integers represented in
 canonical decimal form, without exponent notation, leading plus signs, insignificant fractional
@@ -481,6 +485,9 @@ of the bot-signed request body.
 
 ### Mint Request Verification
 
+Before applying scope comparisons, validate the delegate's operation and resource lists, bot policy
+and address list, index range, per-action use cap, time window, and any legitimacy reference.
+
 A mint verifier MUST:
 
 1. recover and validate the delegate issuer signature;
@@ -613,6 +620,11 @@ Implementations MUST treat `identityRoot`, `domainSeed`, `actionSeed`, `actionSe
 `mintMaterial`, bot seeds, and private keys as secret signing material.
 
 Implementations SHOULD zero temporary seed buffers after use where the runtime permits.
+
+The JavaScript SDK's three consuming mint helpers (`buildMintDelegate`, `buildMintRequest` and
+`mintActionCapability`) clear the supplied secret buffer after use. They reject an entirely
+zero-filled input at the helper boundary to catch reuse of those cleared bytes. Callers can
+supply a fresh local copy of the same original secret for each invocation, including retries.
 
 Implementations MUST NOT log private signing material.
 

@@ -127,6 +127,25 @@ test('canonicalJSON is deterministic for key order, whitespace, and nesting', ()
     assert.throws(() => canonicalJSON({ n: 1e21 }), /canonical JSON numbers must be safe integers/);
 });
 
+test('canonicalization and signing reject Date, Map and Set values, including nested values', () => {
+    const seed = hexToBytes(vector.action.actionSeedHex);
+    for (const value of [new Date(FIXED_NOW), new Map([['zone', 3]]), new Set(['zone'])]) {
+        const payload = { readings: [value] };
+        assert.throws(() => canonicalJSON(value), /canonical JSON/);
+        assert.throws(() => contentHash(payload), /canonical JSON/);
+        assert.throws(() => signAction(seed, payload), /canonical JSON/);
+    }
+});
+
+test('an explicit ISO timestamp is preserved and verified across a JSON round trip', () => {
+    const payload = { observedAt: new Date(FIXED_NOW).toISOString() };
+    assert.equal(canonicalJSON(payload), '{"observedAt":"2026-08-17T12:00:00.000Z"}');
+    const signature = signAction(hexToBytes(vector.action.actionSeedHex), payload);
+    const input = { signature, expectedAddress: vector.action.agentAddress };
+    assert.equal(verifyAction({ ...input, message: JSON.parse(JSON.stringify(payload)) }).valid, true);
+    assert.equal(verifyAction({ ...input, message: { observedAt: new Date(FIXED_NOW + 1).toISOString() } }).valid, false);
+});
+
 test('v1 core vector canonicalization, hashes, addresses, and signatures match', () => {
     assert.equal(canonicalJSON(vector.domain.domainInfo), vector.domain.canonicalDomainInfo);
     assert.equal(contentHash(vector.domain.canonicalDomainInfo), vector.domain.domainHash);
@@ -410,20 +429,41 @@ test('v1 remote mint delegation vector matches exported SDK behavior', () => {
     assert.equal(recoverActionAddress(mint.remotePayload, mint.remoteSignature), mint.remoteRecoveredAddress);
 });
 
+test('mint helpers accept fresh offline copies of the same secret and reject spent bytes', () => {
+    const { delegate, request, mintMaterialHex, remoteCapability } = vector.mintDelegation;
+    const cases = [
+        [deriveDomainSeed(), bytes => buildMintDelegate(bytes, delegate).issuerSignature, delegate.issuerSignature],
+        [hexToBytes(vector.seeds.botSeedHex), bytes => buildMintRequest(bytes, delegate, request).botSignature, request.botSignature],
+        [hexToBytes(mintMaterialHex), bytes => mintActionCapability(bytes, delegate, request).agentAddress, remoteCapability.agentAddress],
+    ];
+    for (const [original, run, expected] of cases) {
+        const workingCopy = Uint8Array.from(original);
+        const sharedView = workingCopy.subarray();
+        assert.equal(run(workingCopy), expected);
+        assert.throws(() => run(workingCopy), /all zeroes/);
+        assert.throws(() => run(sharedView), /all zeroes/);
+        assert.throws(() => run(Uint8Array.from(workingCopy)), /all zeroes/);
+        assert.equal(run(Uint8Array.from(original)), expected);
+    }
+});
+
 test('mint helpers clear their supplied key buffers on early errors', () => {
     const { delegate, request, mintMaterialHex } = vector.mintDelegation;
     const zeroed = new Uint8Array(32);
     const domainSeed = deriveDomainSeed();
     assert.throws(() => buildMintDelegate(domainSeed, { ...delegate, avatarAddress: '' }), /avatarAddress/);
     assert.deepEqual(domainSeed, zeroed);
+    assert.throws(() => buildMintDelegate(domainSeed, delegate), /domainSeed is all zeroes/);
 
     const botSeed = hexToBytes(vector.seeds.botSeedHex);
     const mintMaterial = hexToBytes(mintMaterialHex);
     const invalidDelegate = { ...delegate, domainHash: undefined };
     assert.throws(() => buildMintRequest(botSeed, invalidDelegate, request), /JSON-serializable/);
     assert.deepEqual(botSeed, zeroed);
+    assert.throws(() => buildMintRequest(botSeed, delegate, request), /botSeed is all zeroes/);
     assert.throws(() => mintActionCapability(mintMaterial, invalidDelegate, request), /JSON-serializable/);
     assert.deepEqual(mintMaterial, zeroed);
+    assert.throws(() => mintActionCapability(mintMaterial, delegate, request), /mintMaterial is all zeroes/);
 });
 
 test('verifyMintDelegate accepts signed finite, one-sided and perpetual grants offline', () => {
@@ -716,7 +756,13 @@ test('receipt attestations verify locally and fail closed on tamper', () => {
     assert.match(attestation.signature, /^0x[a-f0-9]{130}$/);
 
     const receipt = { ...receiptBody, attestation };
+    assert.equal(verifyReceipt(receipt).valid, true);
+    assert.equal(verifyReceipt(receipt, undefined).valid, true);
     assert.equal(verifyReceipt(receipt, attestation.attesterAddress).valid, true);
+    assert.equal(verifyReceipt(receipt, '0x' + attestation.attesterAddress.slice(2).toUpperCase()).valid, true);
+    for (const pin of ['', '   ', '0x1234', null, false, 0]) {
+        assert.deepEqual(verifyReceipt(receipt, pin), { valid: false, reason: 'expectedAttesterAddress is invalid' });
+    }
     assert.equal(verifyReceipt({ ...receipt, signatureValid: false }, attestation.attesterAddress).reason, 'attester address mismatch');
     assert.equal(verifyReceipt(receipt, vector.action.agentAddress).reason, 'unexpected attester');
     assert.equal(verifyReceipt({ ...receipt, attestation: { ...attestation, signature: flipHexBit(attestation.signature) } }, attestation.attesterAddress).valid, false);

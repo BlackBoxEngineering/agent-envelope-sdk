@@ -14,6 +14,24 @@ function signedRequest(grant, fields = {}) {
     return buildMintRequest(hexToBytes(vector.seeds.botSeedHex), grant, { ...request, ...fields });
 }
 
+test('standalone mint request verification rejects malformed delegate scope fields', (t) => {
+    t.mock.method(Date, 'now', () => now);
+    const cases = [
+        ['allowedOperations', 'send-message'],
+        ['allowedResources', ['channel:support', null]],
+        ['botPolicy', 'unspecified'],
+        ['actionIndexPolicy', { min: 0 }],
+        ['timeWindow', { notBefore: null }],
+        ['legitimacyRef', { legitimacyId: 'test-policy', required: 'true' }],
+    ];
+    for (const [field, value] of cases) {
+        const grant = buildMintDelegate(new Uint8Array(32).fill(7), { ...delegate, [field]: value });
+        const result = verifyMintRequest(signedRequest(grant), grant);
+        const invalidField = field === 'legitimacyRef' ? 'legitimacyRef required' : field;
+        assert.deepEqual(result, { valid: false, reason: invalidField + ' is invalid' });
+    }
+});
+
 test('the requested index and use count must both fit the signed grant', (t) => {
     t.mock.method(Date, 'now', () => now);
     const grant = buildMintDelegate(new Uint8Array(32).fill(7), {

@@ -193,8 +193,10 @@ export function signAction(actionSeed: Uint8Array, message: unknown): string;
 export function verifyAction(input: { message: unknown; signature: string; expectedAddress: string }): VerifyActionResult;
 export function recoverActionAddress(message: unknown, signature: string): string;
 export function verifyRecord(record: PublicActionRecord | SovereignPublicActionRecord, input: { payload: unknown; signature: string; actionIndex: number; expectedActionEnvelopeHash?: string }): VerifyRecordResult;
+/** Consumes and wipes domainSeed in place, including on processing errors. Pass a fresh 32-byte copy of the same secret per call. Throws on all-zero input. */
 export function buildMintDelegate(domainSeed: Uint8Array, input: MintDelegateInput): MintDelegate;
 export function verifyMintDelegate(delegate: MintDelegate, expectedIssuerAddress: string): MintVerifyResult;
+/** Consumes and wipes botSeed in place, including on processing errors. Pass a fresh 32-byte copy of the same secret per call. Throws on all-zero input. */
 export function buildMintRequest(botSeed: Uint8Array, delegate: MintDelegate, input: MintRequestInput): MintRequest;
 export function verifyMintRequest(request: MintRequest, delegate: MintDelegate): MintVerifyResult;
 export function isAuthorityLegitimate(state: LegitimacyState): MintVerifyResult;
@@ -215,6 +217,7 @@ export interface RemoteMintCapability {
 
 export function seedAddress(seed: Uint8Array): string;
 export function deriveMintMaterial(identityRoot: Uint8Array, domain: { domainHash: string }): Uint8Array;
+/** Consumes and wipes mintMaterial in place, including on processing errors. Pass a fresh 32-byte copy of the same secret per call. Throws on all-zero input. */
 export function mintActionCapability(mintMaterial: Uint8Array, delegate: MintDelegate, request: MintRequest): RemoteMintCapability;
 
 // A signed statement from AgentEnvelope's hosted verifier about a fact it computed.
@@ -238,6 +241,6 @@ export interface VerifyReceiptResult {
  *  if present on the input, is stripped before signing. Used by the hosted backend. */
 export function signReceipt(attesterSeed: Uint8Array, receiptBody: Record<string, unknown>): ReceiptAttestation;
 
-/** Verifies an attested receipt. Always pass the published attester address as
- *  `expectedAttesterAddress` — without it, only self-consistency is checked. */
+/** Verifies a receipt offline. Omission or undefined checks signature self-consistency.
+ *  Supply a trusted 0x-prefixed 20-byte address to pin the signer. Malformed pins return valid: false. */
 export function verifyReceipt(receipt: Record<string, unknown> & { attestation?: ReceiptAttestation }, expectedAttesterAddress?: string): VerifyReceiptResult;

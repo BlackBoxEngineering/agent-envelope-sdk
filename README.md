@@ -125,15 +125,26 @@ console.log(report.valid, report.checks);
 
 ### Bot side - mint a capability via the hosted API
 
+`buildMintDelegate`, `buildMintRequest`, and `mintActionCapability` overwrite the caller's
+32-byte `domainSeed`, `botSeed`, and `mintMaterial` buffers respectively with zeroes before
+returning, including when processing throws. Other views over those bytes see the zeroes too.
+To catch accidental reuse of a cleared buffer, the three helpers reject any input consisting
+of 32 zero bytes. For each call or retry, decode the **same original secret** into a fresh array
+with `hexToBytes`, or keep the original bytes in your worker and pass `Uint8Array.from(original)`.
+Making this copy is a local operation that works offline with the existing key and delegate.
+
+If a deterministic test used 32 zero bytes as its mint secret, switch to a fixed nonzero
+32-byte fixture and pass a fresh copy for each call. Regenerate any expected addresses or
+signatures derived from the old fixture.
+
 ```js
 import { buildMintRequest, hexToBytes, mintActionCapability } from 'agent-envelope-sdk';
 import { AgentEnvelopeClient } from 'agent-envelope-sdk/client';
 
 const client = new AgentEnvelopeClient({ apiKey: process.env.AE_API_KEY });
-const botSeed = hexToBytes(process.env.AE_BOT_KEY);
 const delegate = await client.getStoredDelegate(process.env.AE_DELEGATE_ID);
 
-const request = buildMintRequest(botSeed, delegate, {
+const request = buildMintRequest(hexToBytes(process.env.AE_BOT_KEY), delegate, {
   agentId: process.env.AE_BOT_ID,
   operation: 'send-message',
   resources: ['thread:customer-123'],
@@ -179,6 +190,10 @@ For named workers or regulated deployments, issue delegates with `botPolicy: 'ad
 `allowedBotAddresses`.
 
 ### Verify a hosted attestation
+
+`verifyReceipt(receipt)` checks the signature against the attester named in the receipt.
+To require a particular signer, supply its independently trusted address as the second argument.
+Omission or `undefined` selects the unpinned check. An empty or malformed address returns `valid: false`.
 
 When the hosted verifier is provisioned with an attestation key, verify reports and mint receipts
 carry an `attestation`. Pin the published attester address out-of-band and pass the report returned
