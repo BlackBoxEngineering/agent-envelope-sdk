@@ -48,6 +48,11 @@ Offline verification proves provenance and integrity; it does not prove nonce fr
 delegate revocation state, live legitimacy state, or whether a max-use slot has already been
 consumed.
 
+See the [security model and deployment assumptions](SECURITY.md#deployment-assumptions-and-failure-behaviour)
+for root-compromise recovery, offline evidence freshness, uncertain policy inputs, clock reliability,
+and authority modelling and migration. These are host responsibilities, not guarantees supplied
+by a valid signature.
+
 ## Specification
 
 The canonical AgentEnvelope v1 specification is published in [spec/](spec/README.md).

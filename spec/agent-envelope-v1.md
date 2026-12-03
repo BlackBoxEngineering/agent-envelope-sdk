@@ -616,6 +616,12 @@ signature format, address derivation, or normative object semantics MUST use a n
 
 ## Security Considerations
 
+The accompanying [security model and deployment guidance](../SECURITY.md#deployment-assumptions-and-failure-behaviour)
+describes root compromise and recovery, evidence freshness during partitions, uncertain inputs,
+clock skew and rollback, and authority modelling and migration. That guidance distinguishes host
+operational responsibilities from the protocol checks specified here; it does not change v1
+derivation, signature or wire-format rules.
+
 Implementations MUST treat `identityRoot`, `domainSeed`, `actionSeed`, `actionSeedHex`,
 `mintMaterial`, bot seeds, and private keys as secret signing material.
 
