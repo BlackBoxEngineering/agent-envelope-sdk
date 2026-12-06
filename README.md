@@ -214,6 +214,18 @@ const result = verifyReceipt(report, PUBLISHED_ATTESTER_ADDRESS);
 console.log(result.valid, result.attesterAddress);
 ```
 
+## Experimental v2 signing prototype (source checkout only)
+
+[pq-identity.js](./src/pq-identity.js) is an offline experiment, not a published
+entry point, a compliance claim, or a change to v1 records. Install development
+dependencies to try it. `createSigningIdentity(actionSeed, mode)` takes a private,
+already action-scoped 32-byte seed. Select `secp256k1`, `ml-dsa-65`, or `hybrid`
+(default) at creation. Call `signer.sign(payload)` and share only
+`signer.publicIdentity` through a trusted channel. Call `signer.destroy()` when done.
+`verifyIdentityAction(trustedPublicIdentity, payload, signatures)` uses the identity's
+mode, not the creation default; hybrid requires both signatures. This verifies a
+signature, not permission to execute. The experimental formats are not frozen.
+
 ## Key Properties
 
 | Property | Description |
